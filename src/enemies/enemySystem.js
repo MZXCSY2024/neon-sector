@@ -155,8 +155,9 @@ export class EnemySystem {
         }
       }
 
-      e.x += (e.vx + sepX) * dt;
-      e.y += (e.vy + sepY) * dt;
+      const spdMult = combat.statusSystem ? combat.statusSystem.getSpeedMultiplier(e) : 1;
+      e.x += (e.vx * spdMult + sepX) * dt;
+      e.y += (e.vy * spdMult + sepY) * dt;
 
       // 房间边界与障碍
       const wt = GAME_CONFIG.wallThickness + e.radius;
@@ -292,7 +293,7 @@ export class EnemySystem {
     }
   }
 
-  render(ctx, highQuality) {
+  render(ctx, highQuality, statusSystem = null) {
     // 先绘制攻击预警
     for (let i = 0; i < this.telegraphs.length; i++) {
       const t = this.telegraphs[i];
@@ -393,6 +394,8 @@ export class EnemySystem {
         ctx.stroke();
         ctx.restore();
       }
+
+      if (statusSystem) statusSystem.renderIndicators(ctx, e);
 
       // 血条（仅受伤或精英显示）
       if (e.hp < e.maxHp || e.isElite) {

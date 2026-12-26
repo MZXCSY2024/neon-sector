@@ -9,8 +9,12 @@ import { EnemySystem } from '../enemies/enemySystem.js';
 import { BossSystem } from '../bosses/bossSystem.js';
 import { CombatSystem } from '../systems/combatSystem.js';
 import { UpgradeSystem } from '../systems/upgradeSystem.js';
+import { ZoneSystem } from '../systems/zoneSystem.js';
+import { SummonSystem } from '../systems/summonSystem.js';
+import { SchoolSystem } from '../systems/schoolSystem.js';
 import { renderRoomBackground, renderRoomMap } from '../systems/renderer.js';
 import { SaveManager } from '../storage/saveManager.js';
+import { SeededRNG, generateRunSeed } from '../utils/rng.js';
 import { circleIntersectsRect, clamp } from '../utils/math.js';
 
 const OPP_DIR = { N: 'S', S: 'N', E: 'W', W: 'E' };
@@ -32,16 +36,21 @@ export class Game {
     this.input.onMapShortcut = () => this.toggleMap();
     this.input.onNumberShortcut = (idx) => this.ui.pickUpgradeByIndex(idx);
 
+    this.rng = new SeededRNG(generateRunSeed());
     this.player = new Player();
     this.weaponSystem = new WeaponSystem();
+    this.zoneSystem = new ZoneSystem();
+    this.summonSystem = new SummonSystem();
+    this.schoolSystem = new SchoolSystem();
+    this.schoolMods = this.schoolSystem.recalculate(this.player.weapons);
     this.enemySystem = new EnemySystem();
     this.bossSystem = new BossSystem();
     this.combat = new CombatSystem(this);
     this.upgradeSystem = new UpgradeSystem();
 
     this.mapData = null;
-    this.stats = createRunStats();
-    this.mode = 'menu'; // menu | playing | paused | upgrade | map | gameover | victory
+    this.stats = createRunStats(this.rng.getSeed());
+    this.mode = 'menu';
     this.doorCooldown = 0;
     this.shakeTimer = 0;
     this.shakeIntensity = 0;
@@ -65,7 +74,6 @@ export class Game {
     window.addEventListener('resize', () => this._handleResize());
     window.addEventListener('orientationchange', () => setTimeout(() => this._handleResize(), 120));
 
-    // iPad 切后台 / 锁屏自动保存并暂停
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && this.mode === 'playing') {
         this.saveCurrentRun();
@@ -101,22 +109,31 @@ export class Game {
     return r.cleared;
   }
 
+  recalcSchools() {
+    this.schoolMods = this.schoolSystem.recalculate(this.player.weapons);
+  }
+
   startNewRun() {
     SaveManager.clearRun();
+    const seed = generateRunSeed();
+    this.rng = new SeededRNG(seed);
     this.mapData = generateAreaMap(GAME_CONFIG.targetRooms);
     const room = this.currentRoom;
     this.player.reset(room.width / 2, room.height / 2);
-    this.stats = createRunStats();
+    this.stats = createRunStats(seed);
     this.weaponSystem.reset();
+    this.zoneSystem.clear();
+    this.summonSystem.clear();
     this.enemySystem.clear();
     this.bossSystem.clear();
     this.combat.clearAll();
     this.upgradeSystem.reset();
+    this.recalcSchools();
     this.doorCooldown = 0.6;
     this.mode = 'playing';
     this.input.updateVisibility(true);
     this.ui.showPlaying();
-    this.ui.showToast('已进入区域 1：废弃能源设施，向发光门探索');
+    this.ui.showToast(`种子 #${seed} · 进入废弃能源设施`);
     this.saveCurrentRun();
   }
 
@@ -125,28 +142,35 @@ export class Game {
     if (!data) return this.startNewRun();
     this.mapData = data.map;
     this.player.loadFrom(data.player);
-    this.stats = { ...createRunStats(), ...(data.stats || {}) };
+    const seed = data.seed || data.stats?.seed || generateRunSeed();
+    this.rng = new SeededRNG(seed);
+    if (data.rngState) this.rng.setState(data.rngState);
+    this.stats = { ...createRunStats(seed), ...(data.stats || {}) };
     this.weaponSystem.reset();
+    this.zoneSystem.clear();
+    this.summonSystem.clear();
     this.enemySystem.clear();
     this.bossSystem.clear();
     this.combat.clearAll();
     this.upgradeSystem.reset();
+    this.recalcSchools();
     this.doorCooldown = 0.6;
     this.mode = 'playing';
     this.input.updateVisibility(true);
     this.ui.showPlaying();
 
-    // 若读档时位于未清理战斗房，重新触发当前波次
     const room = this.currentRoom;
     if (room && !room.cleared) {
       this._enterRoomCombat(room);
     }
-    this.ui.showToast('已恢复本地存档进度');
+    this.ui.showToast(`已恢复存档（种子 #${seed}）`);
   }
 
   saveCurrentRun() {
     if (!this.mapData || this.mode === 'gameover' || this.mode === 'victory' || this.mode === 'menu') return;
     SaveManager.saveRun({
+      seed: this.rng.getSeed(),
+      rngState: this.rng.getState(),
       player: this.player.serialize(),
       map: this.mapData,
       stats: this.stats,
@@ -171,8 +195,7 @@ export class Game {
 
   togglePause() {
     if (this.mode === 'playing') this.pauseGame();
-    else if (this.mode === 'paused') this.resumeGame();
-    else if (this.mode === 'map') this.resumeGame();
+    else if (this.mode === 'paused' || this.mode === 'map') this.resumeGame();
   }
 
   toggleMap() {
@@ -208,9 +231,8 @@ export class Game {
   checkLevelUpModal() {
     if (this.mode !== 'playing' || this.player.pendingLevelUps <= 0) return;
     this.player.pendingLevelUps--;
-    const choices = this.upgradeSystem.generateChoices(this.player, 3);
+    const choices = this.upgradeSystem.generateChoices(this.player, 3, this.schoolSystem, this.rng);
     if (choices.length === 0) {
-      // 全满时转化为回血+金币
       this.player.heal(25);
       this.player.gold += 20;
       this.ui.showToast('强化已满：恢复 25 生命并获得 20 金币');
@@ -224,6 +246,10 @@ export class Game {
 
   applyUpgradeChoice(card) {
     this.upgradeSystem.applyChoice(this.player, card);
+    this.recalcSchools();
+    if (card.kind === 'evolution') {
+      this.ui.showToast(`武器进化完成：${card.name}！`);
+    }
     this.mode = 'playing';
     this.ui.hideOverlays();
     this.input.updateVisibility(true);
@@ -236,7 +262,7 @@ export class Game {
   rerollUpgrades() {
     if (this.stats.rerollsLeft <= 0) return null;
     this.stats.rerollsLeft--;
-    return this.upgradeSystem.generateChoices(this.player, 3);
+    return this.upgradeSystem.generateChoices(this.player, 3, this.schoolSystem, this.rng);
   }
 
   skipUpgrade() {
@@ -283,6 +309,7 @@ export class Game {
     this.player.y = spawn.y;
     this.enemySystem.clear();
     this.bossSystem.clear();
+    this.zoneSystem.clear();
     this.combat.clearRoomProjectiles();
     this.doorCooldown = 0.7;
 
@@ -312,6 +339,7 @@ export class Game {
     if (room) room.cleared = true;
     this.bossSystem.clear();
     this.enemySystem.clear();
+    this.zoneSystem.clear();
     this.combat.clearRoomProjectiles();
     this.mode = 'victory';
     this.input.updateVisibility(false);
@@ -326,7 +354,6 @@ export class Game {
     this.mode = 'gameover';
     this.input.resetJoystick();
     this.input.updateVisibility(false);
-    // 严格遵守硬核永久死亡：清除当前对局存档
     SaveManager.clearRun();
     const record = this._buildSummary(false);
     SaveManager.appendHistory(record);
@@ -341,12 +368,15 @@ export class Game {
       this.stats.eliteKills * 120 +
       this.stats.bossKills * 600 +
       clearedRooms * 80 +
+      this.player.evolvedWeapons.length * 180 +
+      this.schoolSystem.activeSynergies.length * 60 +
       (victory ? 500 : 0);
     const rating = victory
-      ? score > 1900 ? 'S' : 'A'
-      : score > 900 ? 'B' : 'C';
+      ? score > 2200 ? 'S' : 'A'
+      : score > 1000 ? 'B' : 'C';
     return {
       victory,
+      seed: this.rng.getSeed(),
       rating,
       score,
       elapsed: this.stats.elapsed,
@@ -355,15 +385,19 @@ export class Game {
       eliteKills: this.stats.eliteKills,
       bossKills: this.stats.bossKills,
       damageDealt: this.stats.damageDealt,
+      statusDamage: this.stats.statusDamage || 0,
       damageTaken: this.stats.damageTaken,
       goldEarned: this.stats.goldEarned,
       energyEarned: this.stats.energyEarned,
+      souls: this.stats.souls || 0,
       clearedRooms,
       totalRooms,
       weaponDamage: { ...this.stats.weaponDamage },
       damageBySource: { ...this.stats.damageBySource },
       lastHitSource: this.stats.lastHitSource,
       weapons: { ...this.player.weapons },
+      evolvedWeapons: [...this.player.evolvedWeapons],
+      activeSynergies: this.schoolSystem.activeSynergies.map((s) => s.name),
       passives: { ...this.player.passives },
     };
   }
@@ -392,34 +426,35 @@ export class Game {
     this.doorCooldown = Math.max(0, this.doorCooldown - dt);
     if (this.shakeTimer > 0) this.shakeTimer = Math.max(0, this.shakeTimer - dt);
 
-    // 每 12 秒自动后台保存一次
     this.saveThrottle += dt;
     if (this.saveThrottle >= 12) {
       this.saveThrottle = 0;
       this.saveCurrentRun();
     }
 
-    // 玩家移动与碰撞
     const moveVec = this.input.getMoveVector();
-    this.player.update(dt, moveVec, room);
+    this.player.update(dt, moveVec, room, this.schoolMods);
 
-    // 汇总可攻击目标（普通敌人 + BOSS）
     const targets = this.enemySystem.enemies.slice();
     if (this.bossSystem.boss && this.bossSystem.boss.active) {
       targets.push(this.bossSystem.boss);
     }
 
-    // 自动攻击武器系统
-    this.weaponSystem.update(dt, this.player, targets, this.combat);
+    this.weaponSystem.update(dt, this.player, targets, this.combat, this.zoneSystem, this.summonSystem, this.schoolMods);
+    this.zoneSystem.update(dt, this.player, targets, this.combat, (k) => this.schoolSystem.hasSynergy(k));
+    this.summonSystem.update(
+      dt,
+      this.player,
+      targets,
+      this.combat,
+      this.player.summonMult + (this.schoolMods.summonMult || 0),
+      this.player.fireRateMult + (this.schoolMods.fireRateMult || 0)
+    );
 
-    // 敌人 AI 与 BOSS 状态机
     this.enemySystem.update(dt, this.player, room, this.combat);
     this.bossSystem.update(dt, this.player, room, this.enemySystem, this.combat);
+    this.combat.update(dt, this.player, room, targets);
 
-    // 战斗掉落、弹幕、特效
-    this.combat.update(dt, this.player, room);
-
-    // 波次与房间清理判定
     if (!room.cleared && room.type !== 'boss') {
       if (this.enemySystem.enemies.length === 0) {
         room.waveIndex++;
@@ -436,13 +471,11 @@ export class Game {
       }
     }
 
-    // 门切换判定
     if (this.isDoorsUnlocked() && this.doorCooldown <= 0) {
       for (const dir of ['N', 'S', 'E', 'W']) {
         const nbId = room.neighbors[dir];
         if (nbId === null) continue;
         const rect = getDoorRect(room, dir);
-        // 略微扩大触发区方便触屏操作
         if (circleIntersectsRect(this.player.x, this.player.y, this.player.radius + 10, rect.x - 4, rect.y - 4, rect.w + 8, rect.h + 8)) {
           this._transitionToRoom(nbId, dir);
           break;
@@ -450,7 +483,6 @@ export class Game {
       }
     }
 
-    // 更新 HUD 与迷你地图
     this.ui.updateHud(this);
     renderRoomMap(document.getElementById('minimap-canvas'), this.mapData, false);
   }
@@ -462,41 +494,24 @@ export class Game {
 
     const room = this.currentRoom;
     if (!room) {
-      // 主菜单背景动态网格装饰
       ctx.strokeStyle = 'rgba(34, 211, 238, 0.06)';
       ctx.lineWidth = 1;
       const offset = (performance.now() * 0.02) % 60;
       ctx.beginPath();
-      for (let x = offset; x < this.viewW; x += 60) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, this.viewH);
-      }
-      for (let y = offset; y < this.viewH; y += 60) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(this.viewW, y);
-      }
+      for (let x = offset; x < this.viewW; x += 60) { ctx.moveTo(x, 0); ctx.lineTo(x, this.viewH); }
+      for (let y = offset; y < this.viewH; y += 60) { ctx.moveTo(0, y); ctx.lineTo(this.viewW, y); }
       ctx.stroke();
       return;
     }
 
-    // 自适应缩放：保证 iPad 横屏下视野宽阔清晰
     const fitX = this.viewW / room.width;
     const fitY = this.viewH / room.height;
     this.scale = clamp(Math.min(fitX, fitY) * 1.06, 0.62, 1.18);
 
     const worldViewW = this.viewW / this.scale;
     const worldViewH = this.viewH / this.scale;
-
-    if (room.width <= worldViewW) {
-      this.camX = (room.width - worldViewW) / 2;
-    } else {
-      this.camX = clamp(this.player.x - worldViewW / 2, 0, room.width - worldViewW);
-    }
-    if (room.height <= worldViewH) {
-      this.camY = (room.height - worldViewH) / 2;
-    } else {
-      this.camY = clamp(this.player.y - worldViewH / 2, 0, room.height - worldViewH);
-    }
+    this.camX = room.width <= worldViewW ? (room.width - worldViewW) / 2 : clamp(this.player.x - worldViewW / 2, 0, room.width - worldViewW);
+    this.camY = room.height <= worldViewH ? (room.height - worldViewH) / 2 : clamp(this.player.y - worldViewH / 2, 0, room.height - worldViewH);
 
     let shakeX = 0;
     let shakeY = 0;
@@ -511,10 +526,12 @@ export class Game {
     ctx.translate(-this.camX + shakeX, -this.camY + shakeY);
 
     renderRoomBackground(ctx, room, this.mapData.rooms, this.isDoorsUnlocked(), highQuality);
+    this.zoneSystem.render(ctx);
     this.combat.render(ctx, highQuality);
-    this.enemySystem.render(ctx, highQuality);
+    this.enemySystem.render(ctx, highQuality, this.combat.statusSystem);
     this.bossSystem.render(ctx, highQuality);
-    this.weaponSystem.render(ctx, this.player, highQuality);
+    this.summonSystem.render(ctx);
+    this.weaponSystem.render(ctx, this.player, highQuality, this.schoolMods);
     this.player.render(ctx, highQuality);
 
     ctx.restore();

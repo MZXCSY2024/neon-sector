@@ -1,8 +1,9 @@
 import { DEFAULT_SETTINGS } from '../data/config.js';
 
-const SAVE_VERSION = 1;
+const SAVE_VERSION = 2;
 const KEYS = {
-  RUN: 'neon_sector_run_v1',
+  RUN_V2: 'neon_sector_run_v2',
+  RUN_V1: 'neon_sector_run_v1',
   HISTORY: 'neon_sector_history_v1',
   SETTINGS: 'neon_sector_settings_v1',
 };
@@ -28,20 +29,28 @@ function safeWrite(key, data) {
 
 export const SaveManager = {
   hasActiveRun() {
-    const data = safeRead(KEYS.RUN);
-    return !!(data && data.version === SAVE_VERSION && data.player && data.map);
+    return !!this.loadRun();
   },
 
   loadRun() {
-    const data = safeRead(KEYS.RUN);
-    if (!data || data.version !== SAVE_VERSION || !data.player || !data.map) {
-      return null;
+    const v2 = safeRead(KEYS.RUN_V2);
+    if (v2 && v2.version === SAVE_VERSION && v2.player && v2.map) {
+      return v2;
     }
-    return data;
+    // 安全兼容迁移旧版 v1 存档
+    const v1 = safeRead(KEYS.RUN_V1);
+    if (v1 && v1.player && v1.map) {
+      return {
+        ...v1,
+        version: SAVE_VERSION,
+        migratedFrom: 1,
+      };
+    }
+    return null;
   },
 
   saveRun(payload) {
-    return safeWrite(KEYS.RUN, {
+    return safeWrite(KEYS.RUN_V2, {
       version: SAVE_VERSION,
       savedAt: Date.now(),
       ...payload,
@@ -50,7 +59,8 @@ export const SaveManager = {
 
   clearRun() {
     try {
-      localStorage.removeItem(KEYS.RUN);
+      localStorage.removeItem(KEYS.RUN_V2);
+      localStorage.removeItem(KEYS.RUN_V1);
     } catch {
       // 忽略无痕模式或存储受限错误
     }
@@ -78,7 +88,6 @@ export const SaveManager = {
       timestamp: Date.now(),
       ...record,
     });
-    // 保留最近 30 条记录
     return safeWrite(KEYS.HISTORY, list.slice(0, 30));
   },
 };
